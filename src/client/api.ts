@@ -163,6 +163,16 @@ export interface SessionScope {
   cwd?: string
 }
 
+/** One discovered git repository under the session working tree. */
+export interface GitRepoInfo {
+  /** Absolute path of the repository root. */
+  path: string
+  /** Display name (path relative to the scan root; dir name for the root). */
+  name: string
+  /** True when this is the session cwd's own repository. */
+  isRoot: boolean
+}
+
 /** Fold a scope into a JSON payload ({cwd} only when present). */
 function scopePayload(scope: SessionScope, extra: Record<string, unknown>): Record<string, unknown> {
   return { sessionId: scope.sessionId, ...(scope.cwd !== undefined && scope.cwd !== '' ? { cwd: scope.cwd } : {}), ...extra }
@@ -186,38 +196,41 @@ export const api = {
    *  `relativePath`); the host streams it under the session workspace. */
   uploadFile: (scope: SessionScope, dir: string, relativePath: string, body: Blob, signal?: AbortSignal) =>
     fetchUpload<{ path: string; size: number }>(scope, dir, relativePath, body, signal),
-  gitStatus: (scope: SessionScope, signal?: AbortSignal) =>
-    call<GitStatusResult>('git.status', scopePayload(scope, {}), signal),
-  gitDiff: (scope: SessionScope, path: string | undefined, staged: boolean, signal?: AbortSignal) =>
-    call<{ diff: string }>('git.diff', scopePayload(scope, { ...(path !== undefined ? { path } : {}), staged }), signal),
-  gitStage: (scope: SessionScope, path?: string) =>
-    call<{ ok: true }>('git.stage', scopePayload(scope, { ...(path !== undefined ? { path } : {}) })),
-  gitUnstage: (scope: SessionScope, path?: string) =>
-    call<{ ok: true }>('git.unstage', scopePayload(scope, { ...(path !== undefined ? { path } : {}) })),
-  gitCommit: (scope: SessionScope, message: string) =>
-    call<{ ok: true }>('git.commit', scopePayload(scope, { message })),
-  gitBranch: (scope: SessionScope, signal?: AbortSignal) =>
-    call<{ current: string; names: string[] }>('git.branch', scopePayload(scope, {}), signal),
-  gitCheckout: (scope: SessionScope, branch: string) =>
-    call<{ ok: true }>('git.checkout', scopePayload(scope, { branch })),
+  gitRepos: (scope: SessionScope, signal?: AbortSignal) =>
+    call<{ repos: GitRepoInfo[] }>('git.repos', scopePayload(scope, {}), signal),
+  gitStatus: (scope: SessionScope, repo?: string, signal?: AbortSignal) =>
+    call<GitStatusResult>('git.status', scopePayload(scope, { ...(repo !== undefined ? { repo } : {}) }), signal),
+  gitDiff: (scope: SessionScope, path: string | undefined, staged: boolean, repo?: string, signal?: AbortSignal) =>
+    call<{ diff: string }>('git.diff', scopePayload(scope, { ...(path !== undefined ? { path } : {}), staged, ...(repo !== undefined ? { repo } : {}) }), signal),
+  gitStage: (scope: SessionScope, path?: string, repo?: string) =>
+    call<{ ok: true }>('git.stage', scopePayload(scope, { ...(path !== undefined ? { path } : {}), ...(repo !== undefined ? { repo } : {}) })),
+  gitUnstage: (scope: SessionScope, path?: string, repo?: string) =>
+    call<{ ok: true }>('git.unstage', scopePayload(scope, { ...(path !== undefined ? { path } : {}), ...(repo !== undefined ? { repo } : {}) })),
+  gitCommit: (scope: SessionScope, message: string, repo?: string) =>
+    call<{ ok: true }>('git.commit', scopePayload(scope, { message, ...(repo !== undefined ? { repo } : {}) })),
+  gitBranch: (scope: SessionScope, repo?: string, signal?: AbortSignal) =>
+    call<{ current: string; names: string[] }>('git.branch', scopePayload(scope, { ...(repo !== undefined ? { repo } : {}) }), signal),
+  gitCheckout: (scope: SessionScope, branch: string, repo?: string) =>
+    call<{ ok: true }>('git.checkout', scopePayload(scope, { branch, ...(repo !== undefined ? { repo } : {}) })),
   /** Recent commit history, lazily pageable (skip/count; defaults 0/30). */
-  gitLog: (scope: SessionScope, count?: number, skip?: number, signal?: AbortSignal) =>
+  gitLog: (scope: SessionScope, count?: number, skip?: number, repo?: string, signal?: AbortSignal) =>
     call<GitLogEntry[]>('git.log', scopePayload(scope, {
       ...(count !== undefined ? { count } : {}),
       ...(skip !== undefined ? { skip } : {}),
+      ...(repo !== undefined ? { repo } : {}),
     }), signal),
   /** Full patch text of one commit (diff display for the history rows). */
-  gitCommitDiff: (scope: SessionScope, hash: string, signal?: AbortSignal) =>
-    call<{ diff: string }>('git.commit-diff', scopePayload(scope, { hash }), signal),
+  gitCommitDiff: (scope: SessionScope, hash: string, repo?: string, signal?: AbortSignal) =>
+    call<{ diff: string }>('git.commit-diff', scopePayload(scope, { hash, ...(repo !== undefined ? { repo } : {}) }), signal),
   /** Discard the worktree changes of one file (the index is untouched). */
-  gitDiscard: (scope: SessionScope, path: string) =>
-    call<{ ok: true }>('git.discard', scopePayload(scope, { path })),
+  gitDiscard: (scope: SessionScope, path: string, repo?: string) =>
+    call<{ ok: true }>('git.discard', scopePayload(scope, { path, ...(repo !== undefined ? { repo } : {}) })),
   /** Revert one commit onto the current branch. */
-  gitRevert: (scope: SessionScope, hash: string) =>
-    call<{ ok: true }>('git.revert', scopePayload(scope, { hash })),
+  gitRevert: (scope: SessionScope, hash: string, repo?: string) =>
+    call<{ ok: true }>('git.revert', scopePayload(scope, { hash, ...(repo !== undefined ? { repo } : {}) })),
   /** Cherry-pick one commit onto the current branch. */
-  gitCherryPick: (scope: SessionScope, hash: string) =>
-    call<{ ok: true }>('git.cherry-pick', scopePayload(scope, { hash })),
+  gitCherryPick: (scope: SessionScope, hash: string, repo?: string) =>
+    call<{ ok: true }>('git.cherry-pick', scopePayload(scope, { hash, ...(repo !== undefined ? { repo } : {}) })),
   /** Release a terminal's process immediately (tab closed; the WS close frame
    *  may be unreachable while the socket is down, so the host also accepts
    *  this explicit route). */

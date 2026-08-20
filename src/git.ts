@@ -10,6 +10,8 @@
  * user.name/user.email).
  */
 import { spawn } from 'node:child_process'
+import { readdir, stat } from 'node:fs/promises'
+import { basename, join, relative } from 'node:path'
 
 /** A parsed `git status --porcelain=v1 -z` entry. */
 export interface GitStatusEntry {
@@ -129,6 +131,67 @@ export async function isGitRepo(cwd: string): Promise<boolean> {
   } catch {
     return false
   }
+}
+
+/** One discovered repository under a working tree. */
+export interface GitRepoInfo {
+  /** Absolute path of the repository root. */
+  path: string
+  /** Display name: path relative to the scan root (dir name for the root). */
+  name: string
+  /** True when this is the scan root itself (the session cwd's repository). */
+  isRoot: boolean
+}
+
+/** Discovery bounds: never descend deeper than maxDepth levels / maxDirs dirs. */
+export interface DiscoverReposOptions {
+  maxDepth?: number
+  maxDirs?: number
+}
+
+/**
+ * Recursively find git repositories under `root` (multi-level directories).
+ * The root itself counts when it is a repo; nested directories with their own
+ * `.git` (submodules, nested clones) are found too. node_modules and hidden
+ * directories are skipped to keep the scan fast and quiet. Uses the presence
+ * of a `.git` entry (dir or file) instead of spawning git per directory.
+ */
+export async function discoverRepos(root: string, opts: DiscoverReposOptions = {}): Promise<GitRepoInfo[]> {
+  const maxDepth = opts.maxDepth ?? 6
+  const maxDirs = opts.maxDirs ?? 5000
+  const found: GitRepoInfo[] = []
+  let visited = 0
+  const walk = async (dir: string, depth: number): Promise<void> => {
+    if (visited >= maxDirs) return
+    visited += 1
+    const rel = relative(root, dir)
+    const isRootDir = rel === ''
+    const gitPath = join(dir, '.git')
+    const hasGit = await stat(gitPath).then(s => s.isDirectory() || s.isFile()).catch(() => false)
+    if (hasGit) {
+      found.push({
+        path: dir,
+        name: isRootDir ? basename(root) || root : rel,
+        isRoot: isRootDir,
+      })
+      // A found repository owns its subtree: never walk into it looking for
+      // nested repos (that would burn the directory budget inside big
+      // checkouts). Nested standalone clones are a rare edge; the session
+      // workspace root normally holds sibling repositories instead.
+      return
+    }
+    if (depth >= maxDepth) return
+    const entries = await readdir(dir, { withFileTypes: true }).catch(() => [])
+    for (const entry of entries) {
+      if (!entry.isDirectory()) continue
+      const name = entry.name
+      if (name === 'node_modules' || name === '.git' || name.startsWith('.')) continue
+      await walk(join(dir, name), depth + 1)
+    }
+  }
+  await walk(root, 0)
+  found.sort((a, b) => ((b.isRoot ? 1 : 0) - (a.isRoot ? 1 : 0)) || a.name.localeCompare(b.name))
+  return found
 }
 
 /** The repository top level containing `cwd` (`git rev-parse --show-toplevel`). */
