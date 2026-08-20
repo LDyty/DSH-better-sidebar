@@ -13,8 +13,8 @@
  * session's authoritative cwd comes from the session store, and terminal
  * processes are keyed by session.
  */
-import { mkdir, open, readFile, rename, rm, stat, writeFile } from 'node:fs/promises'
-import { basename, dirname, extname, isAbsolute, join } from 'node:path'
+import { mkdir, open, readFile, realpath, rename, rm, stat, writeFile } from 'node:fs/promises'
+import { basename, dirname, extname, isAbsolute, join, sep } from 'node:path'
 import type { IncomingMessage } from 'node:http'
 import type { Duplex } from 'node:stream'
 import { WebSocket, WebSocketServer } from 'ws'
@@ -129,6 +129,29 @@ async function resolveGitPath(cwd: string, raw: string): Promise<string> {
   if (isAbsolute(raw)) return requireAbsolute(raw)
   const root = await git.repoRoot(cwd).catch(() => cwd)
   return requireAbsolute(join(root, raw))
+}
+
+/**
+ * Resolve the git working directory for one source-control request: the
+ * optional `repo` field (absolute, or relative to the session cwd — exactly
+ * the shape `git.repos` returns) overrides the session cwd. The target must
+ * be a real path INSIDE the session working tree and a git repository, so a
+ * crafted payload can never reach outside the tree.
+ */
+async function gitCwdOf(payload: unknown, cwd: string): Promise<string> {
+  const repo = (payload as { repo?: unknown }).repo
+  if (repo === undefined || repo === null || repo === '') return cwd
+  const raw = String(repo)
+  const abs = isAbsolute(raw) ? raw : join(cwd, raw)
+  const resolved = await realpath(abs).catch(() => abs)
+  const root = await realpath(cwd).catch(() => cwd)
+  if (resolved !== root && !resolved.startsWith(root + sep)) {
+    throw new SidebarError('bad-request', 'repo must be inside the session working tree')
+  }
+  if (!await git.isGitRepo(resolved)) {
+    throw new SidebarError('bad-request', `not a git repository: ${resolved}`)
+  }
+  return resolved
 }
 
 /** How many leading bytes a binary read returns for client-side detect sniffing. */
@@ -284,45 +307,53 @@ function buildApi(
     },
     'git.status': async (payload) => {
       const { cwd } = cwdOf(payload)
-      return git.status(cwd)
+      const gitCwd = await gitCwdOf(payload, cwd)
+      return git.status(gitCwd)
     },
     'git.diff': async (payload) => {
       const { cwd } = cwdOf(payload)
+      const gitCwd = await gitCwdOf(payload, cwd)
       const record = payload as { path?: unknown; staged?: unknown }
-      const path = record.path === undefined ? undefined : await resolveGitPath(cwd, requireString(payload, 'path'))
-      return { diff: await git.diff(cwd, path, record.staged === true) }
+      const path = record.path === undefined ? undefined : await resolveGitPath(gitCwd, requireString(payload, 'path'))
+      return { diff: await git.diff(gitCwd, path, record.staged === true) }
     },
     'git.stage': async (payload) => {
       const { cwd } = cwdOf(payload)
+      const gitCwd = await gitCwdOf(payload, cwd)
       const record = payload as { path?: unknown }
       const path = record.path === undefined ? undefined : requireString(payload, 'path')
-      await git.stage(cwd, path)
+      await git.stage(gitCwd, path)
       return { ok: true }
     },
     'git.unstage': async (payload) => {
       const { cwd } = cwdOf(payload)
+      const gitCwd = await gitCwdOf(payload, cwd)
       const record = payload as { path?: unknown }
       const path = record.path === undefined ? undefined : requireString(payload, 'path')
-      await git.unstage(cwd, path)
+      await git.unstage(gitCwd, path)
       return { ok: true }
     },
     'git.commit': async (payload) => {
       const { cwd } = cwdOf(payload)
+      const gitCwd = await gitCwdOf(payload, cwd)
       const message = requireString(payload, 'message')
-      await git.commit(cwd, message)
+      await git.commit(gitCwd, message)
       return { ok: true }
     },
     'git.branch': async (payload) => {
       const { cwd } = cwdOf(payload)
-      return git.branches(cwd)
+      const gitCwd = await gitCwdOf(payload, cwd)
+      return git.branches(gitCwd)
     },
     'git.checkout': async (payload) => {
       const { cwd } = cwdOf(payload)
-      await git.checkout(cwd, requireString(payload, 'branch'))
+      const gitCwd = await gitCwdOf(payload, cwd)
+      await git.checkout(gitCwd, requireString(payload, 'branch'))
       return { ok: true }
     },
     'git.log': async (payload) => {
       const { cwd } = cwdOf(payload)
+      const gitCwd = await gitCwdOf(payload, cwd)
       const record = payload as { count?: unknown; skip?: unknown }
       const count = typeof record.count === 'number' && Number.isInteger(record.count) && record.count > 0
         ? record.count
@@ -330,32 +361,41 @@ function buildApi(
       const skip = typeof record.skip === 'number' && Number.isInteger(record.skip) && record.skip >= 0
         ? record.skip
         : undefined
-      return git.log(cwd, count, skip)
+      return git.log(gitCwd, count, skip)
     },
     'git.commit-diff': async (payload) => {
       const { cwd } = cwdOf(payload)
-      return { diff: await git.commitDiff(cwd, requireString(payload, 'hash')) }
+      const gitCwd = await gitCwdOf(payload, cwd)
+      return { diff: await git.commitDiff(gitCwd, requireString(payload, 'hash')) }
     },
     'git.discard': async (payload) => {
       const { cwd } = cwdOf(payload)
-      await git.discard(cwd, await resolveGitPath(cwd, requireString(payload, 'path')))
+      const gitCwd = await gitCwdOf(payload, cwd)
+      await git.discard(gitCwd, await resolveGitPath(gitCwd, requireString(payload, 'path')))
       return { ok: true }
     },
     'git.revert': async (payload) => {
       const { cwd } = cwdOf(payload)
-      await git.revert(cwd, requireString(payload, 'hash'))
+      const gitCwd = await gitCwdOf(payload, cwd)
+      await git.revert(gitCwd, requireString(payload, 'hash'))
       return { ok: true }
     },
     'git.cherry-pick': async (payload) => {
       const { cwd } = cwdOf(payload)
-      await git.cherryPick(cwd, requireString(payload, 'hash'))
+      const gitCwd = await gitCwdOf(payload, cwd)
+      await git.cherryPick(gitCwd, requireString(payload, 'hash'))
       return { ok: true }
     },
     'git.show': async (payload) => {
       const { cwd } = cwdOf(payload)
-      const path = await resolveGitPath(cwd, requireString(payload, 'path'))
+      const gitCwd = await gitCwdOf(payload, cwd)
+      const path = await resolveGitPath(gitCwd, requireString(payload, 'path'))
       const rev = requireString(payload, 'rev')
-      return { content: await git.show(cwd, rev, path) }
+      return { content: await git.show(gitCwd, rev, path) }
+    },
+    'git.repos': async (payload) => {
+      const { cwd } = cwdOf(payload)
+      return { repos: await git.discoverRepos(cwd) }
     },
     // Release a terminal immediately. The WebSocket close frame already does
     // this while the socket is open; this route covers the tab-close that
